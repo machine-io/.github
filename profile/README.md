@@ -15,10 +15,11 @@ turn them into open specs and tools.
 
 ## Start here
 
-| Repo | What it is |
+| Repo / Guide | What it is |
 |---|---|
 | [spec](https://github.com/machine-io/spec) | 行业需求与痛点收集，沉淀为 spec / Industry requirements → written specs |
 | [archboard](https://github.com/machine-io/archboard) | 架构图看板：把各项目的架构图汇到一个地方，上传 HTML、切 tab 对比 / Architecture board: one place to see every project's architecture diagram |
+| [CI Runner Routing & AI PR Review](../docs/ci-runner-and-ai-review.md) | 组织级可插拔 CI 分流与非阻塞 AI PR Review 接入指南（含 Coding Agent 迁移指令） |
 
 ## Get involved
 

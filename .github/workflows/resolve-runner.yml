@@ -1,0 +1,109 @@
+name: Resolve Org Runner Pool
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Runner routing mode: auto | hosted | self-hosted"
+        required: false
+        type: string
+        default: "auto"
+      override_labels:
+        description: "Optional JSON array overriding runner labels (e.g. from vars.CI_RUNNER_LABELS)"
+        required: false
+        type: string
+        default: ""
+      use_self_hosted:
+        description: "Optional 'true'/'false' override for billing flag; empty reads vars.CI_BILLING_USE_SELF_HOSTED"
+        required: false
+        type: string
+        default: ""
+      hosted_labels:
+        description: "JSON array for GitHub-hosted runner pool"
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      self_hosted_labels:
+        description: "Optional JSON array for self-hosted fallback pool; empty reads vars.CI_SELF_HOSTED_LABELS then org-linux"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      labels:
+        description: "Resolved JSON array string to pass into fromJSON(...) for runs-on"
+        value: ${{ jobs.select.outputs.labels }}
+      pool:
+        description: "Resolved pool identifier: hosted | self-hosted | override"
+        value: ${{ jobs.select.outputs.pool }}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe GitHub-hosted runner availability
+    if: >-
+      inputs.mode == 'auto' &&
+      inputs.override_labels == '' &&
+      vars.CI_RUNNER_LABELS == '' &&
+      inputs.use_self_hosted != 'true' &&
+      (inputs.use_self_hosted == 'false' || vars.CI_BILLING_USE_SELF_HOSTED != 'true')
+    runs-on: ${{ fromJSON(inputs.hosted_labels) }}
+    continue-on-error: true
+    timeout-minutes: 2
+    outputs:
+      hosted: ${{ steps.mark.outputs.hosted }}
+    steps:
+      - id: mark
+        run: echo "hosted=true" >> "$GITHUB_OUTPUT"
+
+  select:
+    name: Finalize runner pool
+    needs: probe
+    if: ${{ !cancelled() }}
+    runs-on: >-
+      ${{ fromJSON(
+        inputs.override_labels != '' && inputs.override_labels ||
+        (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS) ||
+        (inputs.mode == 'hosted' && inputs.hosted_labels) ||
+        (inputs.mode == 'self-hosted' && (inputs.self_hosted_labels || vars.CI_SELF_HOSTED_LABELS || '["self-hosted","org-linux"]')) ||
+        (needs.probe.outputs.hosted == 'true' && inputs.hosted_labels) ||
+        (inputs.self_hosted_labels || vars.CI_SELF_HOSTED_LABELS || '["self-hosted","org-linux"]')
+      ) }}
+    timeout-minutes: 5
+    outputs:
+      labels: ${{ steps.emit.outputs.labels }}
+      pool: ${{ steps.emit.outputs.pool }}
+    steps:
+      - id: emit
+        env:
+          MODE: ${{ inputs.mode }}
+          OVERRIDE_INPUT: ${{ inputs.override_labels }}
+          OVERRIDE_VAR: ${{ vars.CI_RUNNER_LABELS }}
+          HOSTED_LABELS: ${{ inputs.hosted_labels }}
+          SELF_HOSTED_INPUT: ${{ inputs.self_hosted_labels }}
+          SELF_HOSTED_VAR: ${{ vars.CI_SELF_HOSTED_LABELS }}
+          PROBE_HOSTED: ${{ needs.probe.outputs.hosted }}
+        run: |
+          if [ -n "$OVERRIDE_INPUT" ]; then
+            LABELS="$OVERRIDE_INPUT"
+            POOL="override"
+          elif [ -n "$OVERRIDE_VAR" ]; then
+            LABELS="$OVERRIDE_VAR"
+            POOL="override"
+          elif [ "$MODE" = "hosted" ]; then
+            LABELS="$HOSTED_LABELS"
+            POOL="hosted"
+          elif [ "$MODE" = "self-hosted" ]; then
+            LABELS="${SELF_HOSTED_INPUT:-${SELF_HOSTED_VAR:-[\"self-hosted\",\"org-linux\"]}}"
+            POOL="self-hosted"
+          elif [ "$PROBE_HOSTED" = "true" ]; then
+            LABELS="$HOSTED_LABELS"
+            POOL="hosted"
+          else
+            LABELS="${SELF_HOSTED_INPUT:-${SELF_HOSTED_VAR:-[\"self-hosted\",\"org-linux\"]}}"
+            POOL="self-hosted"
+          fi
+          echo "Selected pool=$POOL labels=$LABELS"
+          echo "labels=$LABELS" >> "$GITHUB_OUTPUT"
+          echo "pool=$POOL" >> "$GITHUB_OUTPUT"

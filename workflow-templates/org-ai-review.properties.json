@@ -1,0 +1,6 @@
+{
+  "name": "machine-io Advisory AI PR Review",
+  "description": "Non-blocking chunked AI PR review using org runner routing and org-managed gateway secrets.",
+  "iconName": "octicon code-review",
+  "categories": ["Code quality"]
+}

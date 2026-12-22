@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [$default-branch]
+  pull_request:
+    branches: [$default-branch]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner pool mode"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - hosted
+          - self-hosted
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runner:
+    uses: machine-io/.github/.github/workflows/resolve-runner.yml@main
+    with:
+      mode: ${{ inputs.runner || 'auto' }}
+      use_self_hosted: ${{ vars.CI_BILLING_USE_SELF_HOSTED }}
+      self_hosted_labels: ${{ vars.CI_SELF_HOSTED_LABELS }}
+      override_labels: ${{ vars.CI_RUNNER_LABELS }}
+
+  verify:
+    needs: runner
+    if: ${{ !cancelled() && needs.runner.outputs.labels != '' }}
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replace with repository checks
+        run: echo "Running CI on pool=${{ needs.runner.outputs.pool }} labels=${{ needs.runner.outputs.labels }}"

@@ -1,0 +1,171 @@
+name: Advisory AI PR Review
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "Model name override (default: vars.CI_AI_REVIEW_MODEL)"
+        required: false
+        type: string
+        default: ""
+      api_base:
+        description: "OpenAI-compatible API base URL override (default: vars.CI_AI_REVIEW_API_BASE)"
+        required: false
+        type: string
+        default: ""
+      prompt_path:
+        description: "Path in caller repo for custom review rules; falls back to org default if absent"
+        required: false
+        type: string
+        default: ".github/review/prompt.md"
+      include_regex:
+        description: "Optional regex of repo-relative paths to include (empty = all non-excluded code files)"
+        required: false
+        type: string
+        default: ""
+      exclude_regex:
+        description: "Optional additional regex of repo-relative paths to exclude"
+        required: false
+        type: string
+        default: ""
+      max_chunks:
+        description: "Hard cap on review chunks per PR to control token usage"
+        required: false
+        type: number
+        default: 6
+      max_lines_per_chunk:
+        description: "Max diff lines grouped into one review chunk"
+        required: false
+        type: number
+        default: 1200
+      review_drafts:
+        description: "Whether to run AI review on Draft PRs (default false to save quota)"
+        required: false
+        type: boolean
+        default: false
+      self_hosted_labels:
+        description: "Optional JSON array for self-hosted fallback pool"
+        required: false
+        type: string
+        default: ""
+      override_labels:
+        description: "Optional JSON array overriding runner labels"
+        required: false
+        type: string
+        default: ""
+      use_self_hosted:
+        description: "Optional 'true'/'false' billing routing flag (pass vars.CI_BILLING_USE_SELF_HOSTED)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      AI_REVIEW_API_KEY:
+        description: "Generic API key for any OpenAI-compatible review gateway (passed via secrets: inherit)"
+        required: false
+      SONGKEY_API_KEY:
+        description: "Legacy alias for AI_REVIEW_API_KEY"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  runner:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (inputs.review_drafts || !github.event.pull_request.draft)
+    uses: machine-io/.github/.github/workflows/resolve-runner.yml@main
+    with:
+      use_self_hosted: ${{ inputs.use_self_hosted }}
+      self_hosted_labels: ${{ inputs.self_hosted_labels }}
+      override_labels: ${{ inputs.override_labels }}
+
+  review:
+    name: AI PR Review (advisory)
+    needs: runner
+    if: >-
+      !cancelled() &&
+      needs.runner.outputs.labels != '' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (inputs.review_drafts || !github.event.pull_request.draft)
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - name: Checkout org review tooling
+        uses: actions/checkout@v4
+        with:
+          repository: machine-io/.github
+          ref: main
+          path: _org_ci_review
+          sparse-checkout: .github/review
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run chunked AI review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY || secrets.SONGKEY_API_KEY }}
+          AI_REVIEW_API_BASE: ${{ inputs.api_base || vars.CI_AI_REVIEW_API_BASE }}
+          AI_REVIEW_MODEL: ${{ inputs.model || vars.CI_AI_REVIEW_MODEL }}
+          AI_REVIEW_INCLUDE_REGEX: ${{ inputs.include_regex }}
+          AI_REVIEW_EXCLUDE_REGEX: ${{ inputs.exclude_regex }}
+          AI_REVIEW_MAX_CHUNKS: ${{ inputs.max_chunks }}
+          AI_REVIEW_MAX_LINES: ${{ inputs.max_lines_per_chunk }}
+          REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+          CALLER_PROMPT_PATH: ${{ inputs.prompt_path }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AI_REVIEW_API_KEY" ] || [ -z "$AI_REVIEW_API_BASE" ] || [ -z "$AI_REVIEW_MODEL" ]; then
+            echo "::warning::AI review config incomplete (need AI_REVIEW_API_KEY + CI_AI_REVIEW_API_BASE + CI_AI_REVIEW_MODEL); skipping advisory AI review."
+            exit 0
+          fi
+          PROMPT_FILE="_org_ci_review/.github/review/default-prompt.md"
+          PROMPT_REL="${CALLER_PROMPT_PATH#./}"
+          PROMPT_REL="${PROMPT_REL#/}"
+          if [ -n "$PROMPT_REL" ]; then
+            PROMPT_ENC=$(python3 -c 'import sys, urllib.parse; print("/".join(urllib.parse.quote(seg, safe="") for seg in sys.argv[1].split("/") if seg))' "$PROMPT_REL")
+            PROMPT_CODE=$(curl -sS -w '%{http_code}' -o "$RUNNER_TEMP/caller-prompt.md" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/${PROMPT_ENC}?ref=${REVIEW_SHA}" || echo "000")
+            if [ "$PROMPT_CODE" = "200" ] && [ -s "$RUNNER_TEMP/caller-prompt.md" ]; then
+              PROMPT_FILE="$RUNNER_TEMP/caller-prompt.md"
+            elif [ "$PROMPT_CODE" != "404" ]; then
+              echo "::warning::Fetching custom prompt ${PROMPT_REL} returned HTTP ${PROMPT_CODE}; falling back to org default prompt."
+            fi
+          fi
+          DIFF_CODE=$(curl -sS -w '%{http_code}' -o "$RUNNER_TEMP/pr.diff" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.v3.diff" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" || echo "000")
+          if [ "$DIFF_CODE" = "406" ]; then
+            echo "::warning::PR diff exceeds GitHub API diff size limit (HTTP 406); skipping advisory AI review."
+            exit 0
+          fi
+          if [ "$DIFF_CODE" != "200" ]; then
+            echo "::warning::Failed to fetch PR diff from GitHub API (HTTP ${DIFF_CODE}); skipping advisory AI review."
+            exit 0
+          fi
+          python3 -I _org_ci_review/.github/review/chunk_review.py \
+            "$RUNNER_TEMP/pr.diff" \
+            "$PROMPT_FILE" \
+            "$RUNNER_TEMP/review.md"
+
+      - name: Post or update sticky PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -s "$RUNNER_TEMP/review.md" ]; then
+            python3 -I _org_ci_review/.github/review/post_comment.py "$RUNNER_TEMP/review.md"
+          fi

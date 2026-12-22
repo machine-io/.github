@@ -1,0 +1,6 @@
+{
+  "name": "machine-io CI (Org Runner Routing)",
+  "description": "Starter CI workflow using the pluggable org-level hosted/self-hosted runner router (zero hardcoded hostnames).",
+  "iconName": "octicon workflow",
+  "categories": ["Continuous integration"]
+}
