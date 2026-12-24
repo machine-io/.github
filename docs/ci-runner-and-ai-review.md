@@ -164,5 +164,20 @@ Read https://github.com/machine-io/.github/blob/main/docs/ci-runner-and-ai-revie
 2. If this repo needs a specialized self-hosted fallback (e.g., macOS/Rust), pass `self_hosted_labels` via `with:` or document setting repo variable `CI_SELF_HOSTED_LABELS` instead of hardcoding `runs-on`.
 3. Confirm no stale repo-level `CI_BILLING_USE_SELF_HOSTED` variable shadows the org variable.
 4. Optionally add `.github/workflows/ai-review.yml` calling `machine-io/.github/.github/workflows/ai-review.yml@main` with `secrets: inherit` (do not copy any Python review scripts into this repo).
-5. Validate YAML syntax and report the diff before pushing.
+5. Enforce shared self-hosted runner concurrency hygiene: never bind fixed host ports in `services:` (use ephemeral ports like `ports: ['3306']` / `['5432']` + `${{ job.services.<name>.ports[<port>] }}`), and suffix any custom Docker container/volume/image names with `${{ github.run_id }}-${{ github.run_attempt }}` plus `if: always()` cleanup.
+6. Validate YAML syntax and report the diff before pushing.
 ```
+
+---
+
+## 5. Shared Self-Hosted Runner Concurrency Hygiene (Mandatory for Multi-Runner Hosts)
+
+Because multiple self-hosted runners (e.g. `macmini-m1-x64-org` and `macmini-m1-x64-org-2`) share the **same Linux host / Docker daemon**, two concurrent jobs (across PR + `main`, or across two repos) will collide if workflows hardcode host-global resources:
+
+1. **Dynamic Service Ports Only**:
+   - Never write `ports: ['3306:3306']` or `ports: ['5432:5432']`.
+   - Always use ephemeral host ports (`ports: ['3306']` / `ports: ['5432']`) and reference the assigned port via `${{ job.services.mysql.ports[3306] }}` or `${{ job.services.postgres.ports[5432] }}`.
+2. **Run-Scoped Docker Containers, Volumes & Image Tags**:
+   - Never use bare global names like `--name office`, `docker volume create office-sock`, or `-t app:ci` when multiple jobs may run concurrently on one host.
+   - Define `CI_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}` and suffix container names, volume names, and ephemeral CI image tags with `-${CI_RUN_KEY}` (BuildKit layer cache is still reused across runs).
+   - Always pair with an `if: always()` cleanup step (`docker rm -f`, `docker volume rm`, `docker rmi -f`) so shared runner disk stays clean.

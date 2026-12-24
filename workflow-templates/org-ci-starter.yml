@@ -37,6 +37,10 @@ jobs:
     if: ${{ !cancelled() && needs.runner.outputs.labels != '' }}
     runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
     timeout-minutes: 20
+    # Shared self-hosted runner hygiene: if you add `services:` (MySQL/Postgres/Redis),
+    # publish ephemeral host ports (e.g. `ports: ['5432']`, NEVER `'5432:5432'`) and read
+    # `${{ job.services.<name>.ports[<port>] }}`. Scope any custom Docker container/volume/image
+    # names with `${{ github.run_id }}-${{ github.run_attempt }}` and clean them up with `if: always()`.
     steps:
       - uses: actions/checkout@v4
       - name: Replace with repository checks
