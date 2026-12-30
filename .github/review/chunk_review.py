@@ -255,6 +255,7 @@ def call_llm(
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_err: Exception | None = None
+    saw_filtered = False
     for _attempt in range(max_attempts):
         try:
             with opener.open(req, timeout=600) as resp:
@@ -271,16 +272,21 @@ def call_llm(
                     f"content_len={len(content)} reasoning_len={len(msg.get('reasoning_content') or '')}",
                     file=sys.stderr,
                 )
-                return "filtered", "（模型未返回带合法结论标记的有效审查正文，已略过以避免输出原始推理草稿。）"
+                # Empty content is usually a transient sampling failure (the model burns its
+                # budget on reasoning and stops without an answer): resample, do not give up.
+                last_err = None
+                saw_filtered = True
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             print(
                 f"LLM call error on attempt {_attempt + 1}/{max_attempts}: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
-            if _attempt < max_attempts - 1:
-                time.sleep(2)
-    return "error", f"（模型调用失败：{type(last_err).__name__}）"
+        if _attempt < max_attempts - 1:
+            time.sleep(2)
+    if last_err is not None:
+        return "error", f"（模型调用失败：{type(last_err).__name__}）"
+    return "filtered", "（模型未返回带合法结论标记的有效审查正文，已略过以避免输出原始推理草稿。）"
 
 
 def render_report(
