@@ -229,7 +229,7 @@ def call_llm(
     api_base: str,
     api_key: str,
     model: str,
-    max_tokens: int = 8192,
+    max_tokens: int = 32768,
 ) -> tuple[str, str]:
     """Call OpenAI-compatible chat completions.
 
@@ -406,7 +406,7 @@ def main(argv: list[str]) -> int:
             api_base=api_base,
             api_key=api_key,
             model=model,
-            max_tokens=8192,
+            max_tokens=32768,
         )
         return idx, names, status, reply
 
@@ -431,7 +431,7 @@ def main(argv: list[str]) -> int:
             api_base=api_base,
             api_key=api_key,
             model=model,
-            max_tokens=8192,
+            max_tokens=32768,
         )
 
     report = render_report(
