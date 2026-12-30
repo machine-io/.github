@@ -53,6 +53,20 @@ VALID_VERDICT_PREFIXES = (
 )
 BULLET_SEVERITY_RE = re.compile(r"^-\s*\[(?:阻塞|重要|小问题)\]\s*(.+)$")
 TRUNCATED_BULLET_RE = re.compile(r"^-\s*\[(?:阻塞|重要|小问题)\]\s*$")
+CONCLUSION_LINE_RE = re.compile(r"^结论[:：]\s*(可以合并|需要作者确认|有阻塞问题)\s*(.*)$")
+LEGACY_VERDICT_LINE_RE = re.compile(r"^(可以合并|需要作者确认|有阻塞问题)\s*[—–-]+\s*(.+)$")
+VERDICT_BADGES = {"可以合并": "✅", "需要作者确认": "⚠️", "有阻塞问题": "🚫"}
+OUTPUT_SPEC = (
+    "输出格式（严格遵守，否则输出作废）："
+    "先单独输出一行 ===最终结论===，随后——"
+    "①第一行写「结论：」加三选一（可以合并 / 需要作者确认 / 有阻塞问题），"
+    "后面可括注问题计数，如「结论：需要作者确认（1 个重要问题，2 个小问题）」；"
+    "②第二行写「理由：」一两句判断依据，无问题时说明重点检查了什么；"
+    "③发现问题才逐条列出，按 阻塞>重要>小问题 排序，每条固定两行——"
+    "「- [阻塞|重要|小问题] `文件路径` 位置 — 问题」"
+    "换行缩进两格写「后果：可能后果」，再换行缩进两格写「建议：具体改法」；"
+    "无问题就不列条目，禁止编造行号。"
+)
 
 
 def parse_diff_path(header_line: str) -> str | None:
@@ -145,12 +159,46 @@ def sanitize_response(raw_text: str, *, finish_reason: str | None = None) -> tup
     # Reject dangling/truncated severity bullets like `- [重要]` with no content
     if any(TRUNCATED_BULLET_RE.match(ln) for ln in lines):
         return "", False
-    has_valid_first = any(first_line.startswith(prefix) for prefix in VALID_VERDICT_PREFIXES) or bool(
-        BULLET_SEVERITY_RE.match(first_line)
+    has_valid_first = (
+        bool(CONCLUSION_LINE_RE.match(first_line))
+        or any(first_line.startswith(prefix) for prefix in VALID_VERDICT_PREFIXES)
+        or bool(BULLET_SEVERITY_RE.match(first_line))
     )
     if not has_valid_first:
         return "", False
     return text, True
+
+
+def normalize_final_body(body: str) -> str:
+    """Render the leading conclusion line as a scannable `### badge 结论：…` section header.
+
+    Accepts both the standardized 「结论：三选一」 first line and the legacy
+    one-liner (「可以合并 — …」). Bodies without a recognizable conclusion line
+    are returned unchanged.
+    """
+    lines = body.splitlines()
+    if not lines:
+        return body
+    first = lines[0].strip()
+    m = CONCLUSION_LINE_RE.match(first)
+    legacy_rest: str | None = None
+    if m:
+        verdict, rest = m.group(1), m.group(2).strip()
+        header = f"### {VERDICT_BADGES[verdict]} 结论：{verdict}"
+        if rest:
+            header += rest if rest.startswith(("（", "(")) else f"（{rest}）"
+    else:
+        m = LEGACY_VERDICT_LINE_RE.match(first)
+        if not m:
+            return body
+        verdict, legacy_rest = m.group(1), m.group(2).strip()
+        header = f"### {VERDICT_BADGES[verdict]} 结论：{verdict}"
+    remainder = [ln for ln in lines[1:] if ln.strip()]
+    if legacy_rest:
+        remainder.insert(0, legacy_rest)
+    if not remainder:
+        return header
+    return "\n".join([header, "", *remainder]).strip()
 
 
 def should_include(
@@ -321,13 +369,14 @@ def render_report(
         )
 
     joined_ok = "\n\n".join(
-        f"### 块 {idx + 1}（{', '.join(names)}）\n{body}" for idx, names, _, body in ok_parts
+        f"### 块 {idx + 1}（{', '.join(names)}）\n{normalize_final_body(body)}"
+        for idx, names, _, body in ok_parts
     )
     if len(ok_parts) == 1:
-        final_body = ok_parts[0][3]
+        final_body = normalize_final_body(ok_parts[0][3])
         merge_note = ""
     elif merged_final and merged_final[0] == "ok":
-        final_body = merged_final[1]
+        final_body = normalize_final_body(merged_final[1])
         merge_note = ""
     else:
         final_body = joined_ok
@@ -398,6 +447,7 @@ def main(argv: list[str]) -> int:
     sys_msg = (
         "你是代码审查员。只输出最终中文结论与问题列表，禁止输出思考过程或重复指令。"
         "只依据提供的 diff 片段，拿不准请标「待确认」，不要编造行号。"
+        f"{OUTPUT_SPEC}"
     )
 
     def review_one(idx: int, chunk: list[tuple[str, str]]) -> tuple[int, list[str], str, str]:
@@ -405,8 +455,8 @@ def main(argv: list[str]) -> int:
         user_msg = (
             f"{rules}\n\n"
             f"这是第 {idx + 1}/{len(chunks)} 块，包含文件：{', '.join(names)}\n"
-            f"本块最多输出 6 条发现（格式同上），未发现问题请写「可以合并 — 本块未发现问题」。\n"
-            f"请先单独输出一行 `{SECTION_MARK}`，再输出结论与列表：\n\n"
+            f"本块最多输出 6 条发现（格式同系统指令）；未发现问题就不列条目，理由里说明检查了哪些文件。\n"
+            f"请先单独输出一行 `{SECTION_MARK}`，再按系统指令的格式输出结论：\n\n"
             + "".join(body for _, body in chunk)
         )
         status, reply = call_llm(
@@ -430,9 +480,9 @@ def main(argv: list[str]) -> int:
         )
         merge_msg = (
             f"{rules}\n\n"
-            "以下是分块审查的初步发现，请去重合并并按严重度排序（最多保留 10 条），第一行给一句话结论。"
+            "以下是分块审查的初步发现，请去重合并并按严重度排序（最多保留 10 条）。"
             "只保留有明确文件与实质问题的条目，删去空泛建议与思考过程。"
-            f"请先单独输出一行 `{SECTION_MARK}`，其后只写最终结论和列表：\n\n{joined}"
+            f"请先单独输出一行 `{SECTION_MARK}`，再按系统指令的格式输出结论：\n\n{joined}"
         )
         merged_final = call_llm(
             [{"role": "system", "content": sys_msg}, {"role": "user", "content": merge_msg}],
