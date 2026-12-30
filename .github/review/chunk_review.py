@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -253,7 +254,7 @@ def call_llm(
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_err: Exception | None = None
-    for _ in range(3):
+    for _attempt in range(3):
         try:
             with opener.open(req, timeout=240) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
@@ -272,6 +273,12 @@ def call_llm(
                 return "filtered", "（模型未返回带合法结论标记的有效审查正文，已略过以避免输出原始推理草稿。）"
         except Exception as exc:  # noqa: BLE001
             last_err = exc
+            print(
+                f"LLM call error on attempt {_attempt + 1}/3: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            if _attempt < 2:
+                time.sleep(2)
     return "error", f"（模型调用失败：{type(last_err).__name__}）"
 
 
