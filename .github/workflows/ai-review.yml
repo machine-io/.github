@@ -92,7 +92,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (inputs.review_drafts || !github.event.pull_request.draft)
     runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     continue-on-error: true
     steps:
       - name: Checkout org review tooling

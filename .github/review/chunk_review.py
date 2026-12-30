@@ -231,6 +231,7 @@ def call_llm(
     api_key: str,
     model: str,
     max_tokens: int = 32768,
+    max_attempts: int = 2,
 ) -> tuple[str, str]:
     """Call OpenAI-compatible chat completions.
 
@@ -254,9 +255,9 @@ def call_llm(
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_err: Exception | None = None
-    for _attempt in range(3):
+    for _attempt in range(max_attempts):
         try:
-            with opener.open(req, timeout=240) as resp:
+            with opener.open(req, timeout=600) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 choice = body["choices"][0]
                 msg = choice["message"]
@@ -274,10 +275,10 @@ def call_llm(
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             print(
-                f"LLM call error on attempt {_attempt + 1}/3: {type(exc).__name__}: {exc}",
+                f"LLM call error on attempt {_attempt + 1}/{max_attempts}: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
-            if _attempt < 2:
+            if _attempt < max_attempts - 1:
                 time.sleep(2)
     return "error", f"（模型调用失败：{type(last_err).__name__}）"
 
