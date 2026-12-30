@@ -143,6 +143,47 @@ class ChunkReviewTests(unittest.TestCase):
         self.assertIn("`b.py`", partial)
         self.assertIn("截断 1 个超大文件", partial)
 
+    def test_sanitize_accepts_standardized_conclusion_line(self):
+        text, ok = cr.sanitize_response(
+            "===最终结论===\n结论：可以合并（1 个小问题）\n理由：边界已判空。\n- [小问题] `a.py` L3 — 命名不清晰\n  后果：可读性差。\n  建议：改名。"
+        )
+        self.assertTrue(ok)
+        self.assertTrue(text.startswith("结论：可以合并"))
+
+        # 结论： must be followed by one of the three canonical verdicts
+        cleaned, is_ok = cr.sanitize_response("===最终结论===\n结论：写得还行\n理由：无")
+        self.assertFalse(is_ok)
+        self.assertEqual(cleaned, "")
+
+    def test_normalize_final_body_renders_badge_header(self):
+        normalized = cr.normalize_final_body(
+            "结论：需要作者确认（1 个重要问题）\n理由：缺鉴权。\n- [重要] `a.py` L3 — 接口缺少鉴权\n  后果：越权。\n  建议：加校验。"
+        )
+        self.assertTrue(normalized.startswith("### ⚠️ 结论：需要作者确认（1 个重要问题）"))
+        self.assertIn("理由：缺鉴权。", normalized)
+        self.assertIn("- [重要] `a.py` L3", normalized)
+
+        legacy = cr.normalize_final_body("可以合并 — 本块未发现问题\n- `a.py`：检查了边界")
+        self.assertTrue(legacy.startswith("### ✅ 结论：可以合并"))
+        self.assertIn("本块未发现问题", legacy)
+
+        passthrough = cr.normalize_final_body("- [小问题] `a.py` — 无结论行的原始输出")
+        self.assertEqual(passthrough, "- [小问题] `a.py` — 无结论行的原始输出")
+
+    def test_render_report_includes_conclusion_header(self):
+        report = cr.render_report(
+            model="test-model",
+            sha="abcdef1",
+            parts=[(0, ["a.py"], "ok", "结论：可以合并\n理由：边界已判空。")],
+            merged_final=None,
+            skipped=[],
+            capped=[],
+            truncated=[],
+            max_chunks=6,
+        )
+        self.assertIn("### ✅ 结论：可以合并", report)
+        self.assertIn("理由：边界已判空。", report)
+
     def test_find_sticky_comment_requires_bot_author_and_prefix(self):
         comments = [
             {"id": 10, "user": {"login": "alice"}, "body": f"quoting {pc.MARKER}"},
