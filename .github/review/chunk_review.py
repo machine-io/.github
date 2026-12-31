@@ -289,6 +289,57 @@ def call_llm(
     return "filtered", "（模型未返回带合法结论标记的有效审查正文，已略过以避免输出原始推理草稿。）"
 
 
+VERDICT_ICONS = (
+    ("有阻塞问题", "🔴"),
+    ("需要作者确认", "⚠️"),
+    ("可以合并", "✅"),
+)
+
+
+def body_has_findings(body: str) -> bool:
+    """True if a chunk/merged body contains at least one severity bullet."""
+    return any(BULLET_SEVERITY_RE.match(line.strip()) for line in body.splitlines())
+
+
+def split_verdict(body: str) -> tuple[str, str]:
+    """Split the leading one-line verdict from the findings list."""
+    lines = body.strip().splitlines()
+    if lines and not BULLET_SEVERITY_RE.match(lines[0].strip()):
+        return lines[0].strip(), "\n".join(lines[1:]).strip()
+    return "", body.strip()
+
+
+def verdict_rank(verdict: str) -> int:
+    for rank, (prefix, _) in enumerate(VERDICT_ICONS):
+        if verdict.startswith(prefix):
+            return rank
+    return len(VERDICT_ICONS)
+
+
+def verdict_title(verdict: str) -> str:
+    if verdict.startswith("已审部分"):
+        return f"🟡 AI 审查：{verdict}"
+    for prefix, icon in VERDICT_ICONS:
+        if verdict.startswith(prefix):
+            return f"{icon} AI 审查：{verdict}"
+    return f"✅ AI 审查：{verdict}" if verdict else "✅ AI 审查：可以合并"
+
+
+def file_details(title: str, groups: list[tuple[str, list[str]]]) -> str:
+    """Collapsible file list; one sub-heading per group when there are several groups."""
+    rows: list[str] = []
+    for label, names in groups:
+        if not names:
+            continue
+        if len(groups) > 1 and label:
+            rows.append(f"**{label}**")
+        rows.extend(f"- `{n}`" for n in names)
+        rows.append("")
+    if not rows:
+        return ""
+    return f"\n\n<details><summary>{title}</summary>\n\n" + "\n".join(rows).rstrip() + "\n\n</details>\n"
+
+
 def render_report(
     *,
     model: str,
@@ -300,7 +351,6 @@ def render_report(
     truncated: list[str],
     max_chunks: int,
 ) -> str:
-    head = f"{MARKER}\n**AI 审查（{model} · `{sha or 'HEAD'}`）**"
     ok_parts = [p for p in parts if p[2] == "ok"]
     failed_parts = [p for p in parts if p[2] != "ok"]
     reviewed_files = [f for _, names, _, _ in ok_parts for f in names]
@@ -314,48 +364,71 @@ def render_report(
         extras.append(f"截断 {len(truncated)} 个超大文件")
     if capped:
         extras.append(f"超出上限 `max_chunks={max_chunks}` 省略 {len(capped)} 个文件")
-    extra_note = ("；" + "，".join(extras)) if extras else ""
 
+    def meta(scope: str, *more: str) -> str:
+        items = [f"`{model}`", f"`{sha or 'HEAD'}`", scope, *extras, *more, "仅供参考，不阻塞合并"]
+        return " · ".join(items)
+
+    multi = len(parts) > 1
+
+    def label(idx: int, names: list[str]) -> str:
+        return f"块 {idx + 1}（{len(names)} 个文件）" if multi else ""
+
+    # 全部失败
     if not ok_parts:
-        reasons = "; ".join(f"块 {idx + 1}: {body}" for idx, _, _, body in failed_parts)
-        file_list = "、".join(f"`{f}`" for f in unreviewed_files)
+        reasons = "；".join(
+            (f"块 {idx + 1}：" if multi else "") + body.strip("（）") for idx, _, _, body in failed_parts
+        )
         return (
-            f"{head} — **审查未完成（0/{len(parts)} 块成功，{total_target} 个目标代码文件未完成审查{extra_note}）**。"
-            f"仅供参考，不阻塞合并。\n\n"
-            f"- 未审文件：{file_list}\n"
-            f"- 原因：{reasons}\n"
+            f"{MARKER}\n### ⏸ AI 审查未完成\n\n"
+            + meta(f"0/{len(parts)} 块成功，{total_target} 个代码文件未审")
+            + f"\n\n原因：{reasons}"
+            + file_details(f"未审文件（{len(unreviewed_files)}）", [(label(i, n), n) for i, n, _, _ in failed_parts])
         )
 
-    joined_ok = "\n\n".join(
-        f"### 块 {idx + 1}（{', '.join(names)}）\n{body}" for idx, names, _, body in ok_parts
-    )
-    if len(ok_parts) == 1:
-        final_body = ok_parts[0][3]
-        merge_note = ""
+    # 结论与正文
+    findings_parts = [p for p in ok_parts if body_has_findings(p[3])]
+    note: list[str] = []
+    if not findings_parts:
+        verdict, body = "可以合并 — 未发现问题", ""
+    elif len(findings_parts) == 1:
+        idx, names, _, only_body = findings_parts[0]
+        verdict, items = split_verdict(only_body)
+        body = f"**{label(idx, names)}**\n\n{items}" if len(ok_parts) > 1 else items
     elif merged_final and merged_final[0] == "ok":
-        final_body = merged_final[1]
-        merge_note = ""
+        verdict, body = split_verdict(merged_final[1])
     else:
-        final_body = joined_ok
-        merge_note = "\n\n> 注：汇总合并阶段未返回有效结构化结论，以下直接展示已通过校验的分块审查结果。\n"
+        verdicts = [split_verdict(p[3])[0] for p in findings_parts]
+        verdict = min(verdicts, key=verdict_rank) if verdicts else "需要作者确认"
+        sections = []
+        for idx, names, _, chunk_body in findings_parts:
+            _, items = split_verdict(chunk_body)
+            sections.append(f"**{label(idx, names)}**\n\n{items}" if multi else items)
+        body = "\n\n".join(sections)
+        note.append("汇总步骤未成功，按块列出")
+    if failed_parts and verdict.startswith("可以合并"):
+        verdict = "已审部分未发现问题"
 
     if failed_parts:
-        unrev = "、".join(f"`{f}`" for f in unreviewed_files)
-        status_summary = (
-            f"**部分完成**（已审 {len(reviewed_files)}/{total_target} 个代码文件，"
-            f"{len(ok_parts)}/{len(parts)} 块成功，{len(failed_parts)} 块未完成{extra_note}）"
-        )
-        failed_section = f"\n\n**未完成审查的文件**：{unrev}\n"
+        scope = f"**部分完成**：已审 {len(reviewed_files)}/{total_target} 个代码文件"
     else:
-        status_summary = f"已审 {len(reviewed_files)} 个代码文件（分 {len(parts)} 块）{extra_note}"
-        failed_section = ""
+        scope = f"已审 {len(reviewed_files)} 个代码文件" + (f"（{len(parts)} 块）" if multi else "")
 
-    details = (
-        f"\n\n<details><summary>分块原始发现（{len(ok_parts)} 块有效）</summary>\n\n{joined_ok}\n</details>\n"
-        if len(ok_parts) > 1 and merged_final and merged_final[0] == "ok"
-        else "\n"
+    out = f"{MARKER}\n### {verdict_title(verdict)}\n\n{meta(scope, *note)}"
+    if body:
+        out += f"\n\n{body}"
+    if failed_parts:
+        reasons = "；".join(
+            (f"块 {idx + 1}：" if multi else "") + b.strip("（）") for idx, _, _, b in failed_parts
+        )
+        out += f"\n\n⏸ **未完成审查** {len(unreviewed_files)} 个文件（{reasons}）："
+        out += " " + "、".join(f"`{f}`" for f in unreviewed_files[:5])
+        if len(unreviewed_files) > 5:
+            out += f" 等 {len(unreviewed_files)} 个"
+    out += file_details(
+        f"审查范围（{len(reviewed_files)} 个文件）", [(label(i, n), n) for i, n, _, _ in ok_parts]
     )
-    return f"{head} — {status_summary}。仅供参考，不阻塞合并。{merge_note}\n\n{final_body}{failed_section}{details}"
+    return out.rstrip() + "\n"
 
 
 def main(argv: list[str]) -> int:
@@ -430,9 +503,10 @@ def main(argv: list[str]) -> int:
 
     ok_parts = [p for p in parts if p[2] == "ok"]
     merged_final: tuple[str, str] | None = None
-    if len(ok_parts) > 1:
+    findings_parts = [p for p in ok_parts if body_has_findings(p[3])]
+    if len(findings_parts) > 1:
         joined = "\n\n".join(
-            f"### 块 {idx + 1}（{', '.join(names)}）\n{body}" for idx, names, _, body in ok_parts
+            f"### 块 {idx + 1}（{', '.join(names)}）\n{body}" for idx, names, _, body in findings_parts
         )
         merge_msg = (
             f"{rules}\n\n"
