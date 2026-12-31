@@ -120,7 +120,8 @@ class ChunkReviewTests(unittest.TestCase):
             truncated=[],
             max_chunks=6,
         )
-        self.assertIn("审查未完成（0/1 块成功", all_failed)
+        self.assertIn("AI 审查未完成", all_failed)
+        self.assertIn("0/1 块成功", all_failed)
         self.assertNotIn("已审 2 个代码文件", all_failed)
         self.assertIn("`a.py`", all_failed)
 
@@ -139,9 +140,61 @@ class ChunkReviewTests(unittest.TestCase):
         )
         self.assertIn("部分完成", partial)
         self.assertIn("已审 1/2 个代码文件", partial)
-        self.assertIn("未完成审查的文件", partial)
+        self.assertIn("未完成审查", partial)
+        self.assertNotIn("✅", partial)
         self.assertIn("`b.py`", partial)
         self.assertIn("截断 1 个超大文件", partial)
+
+    def test_render_report_all_clean_is_compact(self):
+        names1 = [f"src/very/long/path/file_{i}.js" for i in range(22)]
+        report = cr.render_report(
+            model="grok-4.7",
+            sha="d898392",
+            parts=[
+                (0, names1, "ok", "可以合并 — 本块未发现问题。"),
+                (1, ["b.py", "c.py"], "ok", "可以合并 — 本块未发现问题"),
+            ],
+            merged_final=None,
+            skipped=["a.lock"] * 5,
+            capped=[],
+            truncated=[],
+            max_chunks=6,
+        )
+        self.assertIn("### ✅ AI 审查：可以合并 — 未发现问题", report)
+        self.assertIn("已审 24 个代码文件（2 块）", report)
+        self.assertNotIn("汇总合并阶段", report)
+        self.assertNotIn("汇总步骤未成功", report)
+        # 文件名只出现在折叠区里，不进标题
+        for line in report.splitlines():
+            if line.startswith("#"):
+                self.assertNotIn("file_0", line)
+        self.assertIn("<details><summary>审查范围（24 个文件）</summary>", report)
+        self.assertIn("**块 1（22 个文件）**", report)
+
+    def test_render_report_findings_merge_failed_lists_only_findings(self):
+        report = cr.render_report(
+            model="m",
+            sha="abc1234",
+            parts=[
+                (0, ["a.py"], "ok", "需要作者确认\n- [重要] a.py:f — 未判空 — 崩溃 — 加判空"),
+                (1, ["b.py"], "ok", "有阻塞问题\n- [阻塞] b.py:g — 金额单位错 — 多发钱 — 改单位"),
+                (2, ["c.py"], "ok", "可以合并 — 本块未发现问题"),
+            ],
+            merged_final=("filtered", "（空）"),
+            skipped=[],
+            capped=[],
+            truncated=[],
+            max_chunks=6,
+        )
+        self.assertIn("### 🔴 AI 审查：有阻塞问题", report)
+        self.assertIn("汇总步骤未成功", report)
+        self.assertIn("- [阻塞] b.py:g", report)
+        self.assertIn("- [重要] a.py:f", report)
+        self.assertNotIn("本块未发现问题", report)
+
+    def test_body_has_findings(self):
+        self.assertFalse(cr.body_has_findings("可以合并 — 本块未发现问题"))
+        self.assertTrue(cr.body_has_findings("需要作者确认\n- [小问题] x.py:1 — a — b — c"))
 
     def test_find_sticky_comment_requires_bot_author_and_prefix(self):
         comments = [
